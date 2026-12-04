@@ -394,9 +394,13 @@ fn compress_internal(
             filters::shuffle(typesize, block_len, src_block, &mut filtered_buf);
             filtered_src = &filtered_buf;
         } else if doshuffle == BLOSC_BITSHUFFLE as i32 {
-            filters::bitshuffle(typesize, block_len, src_block, &mut filtered_buf)
-                .map_err(|_| -1)?;
-            filtered_src = &filtered_buf;
+            // C-blosc1 skips bitshuffle completely (memcpy) when the block's
+            // element count is not a multiple of 8 (`shuffle.c: blosc_internal_bitshuffle`).
+            if extended_header || (block_len / typesize) % 8 == 0 {
+                filters::bitshuffle(typesize, block_len, src_block, &mut filtered_buf)
+                    .map_err(|_| -1)?;
+                filtered_src = &filtered_buf;
+            }
         }
 
         // C does not split the leftover (last partial) block
@@ -539,6 +543,7 @@ type DResult<T> = Result<T, Box<dyn std::error::Error>>;
 /// `blosc_run_decompression_with_context` / `blosc_getitem` consume it.
 struct ChunkHeader {
     header_len: usize,
+    is_blosc1: bool,
     nbytes: usize,
     cbytes: usize,
     blocksize: usize,
@@ -638,6 +643,7 @@ impl ChunkHeader {
 
         Ok(ChunkHeader {
             header_len,
+            is_blosc1,
             nbytes,
             cbytes,
             blocksize,
@@ -654,6 +660,15 @@ impl ChunkHeader {
     /// Returns true if `nblock` is the last, partial block.
     fn is_leftover_block(&self, nblock: usize) -> bool {
         nblock == self.nblocks - 1 && self.nbytes % self.blocksize != 0
+    }
+
+    /// Whether bitunshuffle applies to a block of `block_nbytes`.
+    ///
+    /// C-blosc1 (`shuffle.c: blosc_internal_bitunshuffle`) skips bitunshuffle
+    /// completely when `(block_nbytes / typesize) % 8 != 0`; c-blosc2
+    /// bitunshuffles the largest multiple-of-8 prefix and leaves the tail.
+    fn should_bitshuffle_block(&self, block_nbytes: usize) -> bool {
+        self.dobitshuffle && (!self.is_blosc1 || (block_nbytes / self.typesize) % 8 == 0)
     }
 
     /// Uncompressed size of block `nblock` (the last block may be smaller).
@@ -850,7 +865,7 @@ fn blosc_d(
         let tmp = &mut tmp[..block_nbytes];
         decode_block(hdr, src, nblock, tmp, decoders)?;
         filters::unshuffle(hdr.typesize, block_nbytes, tmp, dest);
-    } else if hdr.dobitshuffle {
+    } else if hdr.should_bitshuffle_block(block_nbytes) {
         ensure_len(tmp, block_nbytes);
         decode_block(hdr, src, nblock, dest, decoders)?;
         filters::bitunshuffle_inplace(hdr.typesize, block_nbytes, dest, tmp)
@@ -998,7 +1013,7 @@ fn getitem_inner(src: &[u8], start: usize, nitems: usize, dest: &mut [u8]) -> DR
                     out,
                 );
             } else {
-                if hdr.dobitshuffle {
+                if hdr.should_bitshuffle_block(block_nbytes) {
                     ensure_len(&mut tmp2, block_nbytes);
                     filters::bitunshuffle_inplace(typesize, block_nbytes, raw, &mut tmp2)
                         .map_err(|e| format!("Bitunshuffle error: {}", e))?;

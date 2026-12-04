@@ -695,3 +695,120 @@ fn blosc1_compress_blusc_decompress_large() {
 
     assert_eq!(src, result);
 }
+
+
+// ============================================================
+// Blosc1 bitshuffle with non-multiple-of-8 element counts
+// (c-blosc1 skips bitshuffle for any block where (block_nbytes / typesize) % 8 != 0)
+// ============================================================
+
+#[test]
+fn blosc1_bitshuffle_zstd_non_multiple_of_8_decompress_and_getitem() {
+    // 451 * 900 = 405_900 elements (405_900 % 8 == 4), typesize = 2 (float16), zstd clevel=9.
+    let nelems = 451 * 900;
+    let typesize = 2usize;
+    let src: Vec<u8> = (0..nelems)
+        .flat_map(|i| (((i * 37) ^ (i >> 3)) as u16).to_le_bytes())
+        .collect();
+
+    let mut compressed = vec![0u8; src.len() + BOUND_BLOSC1_MAX_OVERHEAD as usize];
+    let csize = unsafe {
+        bound_blosc1_compress_ctx(
+            9,
+            BOUND_BLOSC1_BITSHUFFLE as _,
+            typesize,
+            src.len(),
+            src.as_ptr().cast(),
+            compressed.as_mut_ptr().cast(),
+            compressed.len(),
+            BLOSC_ZSTD_COMPNAME.as_ptr().cast(),
+            0,
+            1,
+        )
+    };
+    assert!(
+        csize > 0,
+        "blosc1 bitshuffle zstd compression failed: {csize}"
+    );
+    compressed.truncate(csize as usize);
+
+    // Full decompression
+    let mut decompressed = vec![0u8; src.len()];
+    let dsize = blusc_blosc2_decompress(&compressed, &mut decompressed);
+    assert_eq!(dsize as usize, src.len());
+    assert_eq!(src, decompressed);
+
+    // Partial decompression via getitem (head, middle, and tail)
+    for (start, count) in [(0, 16), (12345, 50), (nelems - 12, 12)] {
+        let mut item_out = vec![0u8; count * typesize];
+        let got = blusc::blosc1_getitem(&compressed, start as i32, count as i32, &mut item_out);
+        assert_eq!(got as usize, count * typesize);
+        assert_eq!(
+            item_out,
+            src[start * typesize..(start + count) * typesize],
+            "getitem mismatch at start={start}, count={count}"
+        );
+    }
+}
+
+#[test]
+fn blosc1_bitshuffle_non_multiple_of_8_roundtrip_both_directions() {
+    for &(typesize, nelems) in &[(2usize, 100), (2, 405_900), (4, 1001), (4, 131_075)] {
+        let src: Vec<u8> = (0..nelems * typesize)
+            .map(|i| ((i * 131 + 17) % 251) as u8)
+            .collect();
+
+        // 1. C-blosc1 compress -> blusc decompress
+        let mut c_comp = vec![0u8; src.len() + BOUND_BLOSC1_MAX_OVERHEAD as usize];
+        let csize = unsafe {
+            bound_blosc1_compress_ctx(
+                5,
+                BOUND_BLOSC1_BITSHUFFLE as _,
+                typesize,
+                src.len(),
+                src.as_ptr().cast(),
+                c_comp.as_mut_ptr().cast(),
+                c_comp.len(),
+                BLOSC_LZ4_COMPNAME.as_ptr().cast(),
+                0,
+                1,
+            )
+        };
+        assert!(csize > 0, "c-blosc1 compress failed: {csize}");
+        c_comp.truncate(csize as usize);
+
+        let mut blusc_out = vec![0u8; src.len()];
+        let dsize = blusc_blosc2_decompress(&c_comp, &mut blusc_out);
+        assert_eq!(dsize as usize, src.len());
+        assert_eq!(
+            src, blusc_out,
+            "c->blusc mismatch for typesize={typesize} nelems={nelems}"
+        );
+
+        // 2. blusc Blosc1 compress -> C-blosc1 decompress
+        let mut r_comp = vec![0u8; src.len() + BOUND_BLOSC1_MAX_OVERHEAD as usize];
+        let rsize = blusc::blosc1_compress(
+            5,
+            blusc::BLOSC_BITSHUFFLE as i32,
+            typesize,
+            &src,
+            &mut r_comp,
+        );
+        assert!(rsize > 0, "blusc blosc1 compress failed: {rsize}");
+        r_comp.truncate(rsize as usize);
+
+        let mut c_out = vec![0u8; src.len()];
+        let cdsize = unsafe {
+            blosc_src::blosc_decompress(
+                r_comp.as_ptr().cast(),
+                c_out.as_mut_ptr().cast(),
+                c_out.len(),
+            )
+        };
+        assert_eq!(cdsize as usize, src.len());
+        assert_eq!(
+            src, c_out,
+            "blusc->c mismatch for typesize={typesize} nelems={nelems}"
+        );
+    }
+}
